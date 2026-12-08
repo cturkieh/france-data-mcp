@@ -67,6 +67,8 @@ describe("Sentry integration", () => {
     vi.mocked(Sentry.captureException).mockClear();
     vi.mocked(Sentry.captureMessage).mockClear();
     vi.mocked(Sentry.flush).mockClear();
+    // `restoreAllMocks` (afterEach) efface `mockResolvedValue` : réarmé à chaque test.
+    vi.mocked(Sentry.flush).mockResolvedValue(true);
     vi.mocked(Sentry.withScope).mockClear();
     mockedScope().setTag.mockClear();
     mockedScope().setContext.mockClear();
@@ -104,7 +106,7 @@ describe("Sentry integration", () => {
     });
 
     it("flushSentry ne crash pas et n'appelle pas Sentry.flush", async () => {
-      await expect(flushSentry()).resolves.toBeUndefined();
+      await expect(flushSentry()).resolves.toBe(true);
       expect(Sentry.flush).not.toHaveBeenCalled();
     });
 
@@ -270,6 +272,13 @@ describe("Sentry integration", () => {
       expect(Sentry.flush).toHaveBeenCalledWith(2000);
     });
 
+    it("flushSentry renvoie le booléen de Sentry.flush (false = délai dépassé)", async () => {
+      __ensureInitForTesting();
+      vi.mocked(Sentry.flush).mockResolvedValueOnce(false);
+      await expect(flushSentry()).resolves.toBe(false);
+      await expect(flushSentry()).resolves.toBe(true);
+    });
+
     it("flushSentry propage le timeout custom", async () => {
       __ensureInitForTesting();
       await flushSentry(500);
@@ -289,7 +298,7 @@ describe("Sentry integration", () => {
     it("flushSentry ne throw pas si Sentry.flush reject", async () => {
       __ensureInitForTesting();
       vi.mocked(Sentry.flush).mockRejectedValueOnce(new Error("flush timeout"));
-      await expect(flushSentry()).resolves.toBeUndefined();
+      await expect(flushSentry()).resolves.toBe(false);
       expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining("Sentry flush failed"));
     });
 
@@ -711,10 +720,17 @@ describe("captureCronCheckIn + alertes de la vigie d'ingestion", () => {
 
   it("captureIngestVigieAlert : niveau error, fingerprint stable, contexte", () => {
     vi.stubEnv("SENTRY_DSN", "https://k@sentry.io/1");
-    captureIngestVigieAlert("ingest_vigie_overdue", "cron muet pour rpps", { sources: ["rpps"] });
-    expect(mockedScope().setFingerprint).toHaveBeenCalledWith(["ingest_vigie_overdue"]);
-    expect(mockedScope().setContext).toHaveBeenCalledWith("ingest_vigie", { sources: ["rpps"] });
-    expect(Sentry.captureMessage).toHaveBeenCalledWith("cron muet pour rpps", "error");
+    captureIngestVigieAlert(
+      ["ingest_vigie_overdue", "rpps"],
+      "rpps sans succès",
+      { source: "rpps" },
+      { "ingest.source": "rpps" },
+    );
+    expect(mockedScope().setFingerprint).toHaveBeenCalledWith(["ingest_vigie_overdue", "rpps"]);
+    expect(mockedScope().setTag).toHaveBeenCalledWith("ingest.vigie", "ingest_vigie_overdue");
+    expect(mockedScope().setTag).toHaveBeenCalledWith("ingest.source", "rpps");
+    expect(mockedScope().setContext).toHaveBeenCalledWith("ingest_vigie", { source: "rpps" });
+    expect(Sentry.captureMessage).toHaveBeenCalledWith("rpps sans succès", "error");
   });
 
   it("captureIngestVigieException : exception capturée avec fingerprint stable", () => {
@@ -726,7 +742,7 @@ describe("captureCronCheckIn + alertes de la vigie d'ingestion", () => {
   });
 
   it("sans DSN : alertes no-op", () => {
-    captureIngestVigieAlert("x", "y", {});
+    captureIngestVigieAlert(["x"], "y", {});
     captureIngestVigieException("x", new Error("z"));
     expect(Sentry.captureMessage).not.toHaveBeenCalled();
     expect(Sentry.captureException).not.toHaveBeenCalled();

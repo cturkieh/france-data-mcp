@@ -5,7 +5,13 @@ import {
   type IngestFreshnessRow,
   type IngestSource,
 } from "../../src/storage/ingest-log.js";
-import { CRON_MAX_GAP_DAYS, describeOverdue, evaluateCronLiveness } from "./ingest-vigie.js";
+import {
+  CRON_MAX_GAP_DAYS,
+  type OverdueSource,
+  describeOverdue,
+  describeOverdueSource,
+  evaluateCronLiveness,
+} from "./ingest-vigie.js";
 
 function row(source: IngestSource, staleness_days: number | null): IngestFreshnessRow {
   return {
@@ -100,11 +106,30 @@ describe("evaluateCronLiveness", () => {
   });
 });
 
-describe("describeOverdue", () => {
-  it("nomme chaque source en retard", () => {
+describe("âge négatif", () => {
+  it("staleness_days < 0 (fin dans le futur) = en retard, pas fraîche", () => {
+    const v = evaluateCronLiveness(allFresh({ finess: -2 }));
+    expect(v.status).toBe("error");
+    expect(v.overdue.map((o) => o.source)).toEqual(["finess"]);
+    expect(describeOverdueSource(v.overdue[0] as OverdueSource)).toContain("dans le futur");
+  });
+});
+
+describe("describeOverdue / describeOverdueSource", () => {
+  it("nomme chaque source, avec la dernière tentative, sans dire « cron muet »", () => {
     const v = evaluateCronLiveness(allFresh({ ameli_ps: 20, finess: null }));
     const msg = describeOverdue(v.overdue);
-    expect(msg).toContain("finess (aucun succès connu)");
-    expect(msg).toContain("ameli_ps (20 j sans succès, seuil 14 j)");
+    expect(msg).toContain("finess : aucun succès connu (dernière tentative : failed)");
+    expect(msg).toContain(
+      "ameli_ps : sans succès depuis 20 j, seuil 14 j (dernière tentative : success)",
+    );
+    expect(msg).not.toContain("muet");
+  });
+
+  it("sans tentative connue : « aucun succès connu » seul", () => {
+    const v = evaluateCronLiveness([]);
+    expect(describeOverdueSource(v.overdue[0] as OverdueSource)).toBe(
+      "finess : aucun succès connu",
+    );
   });
 });

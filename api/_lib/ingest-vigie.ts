@@ -55,6 +55,9 @@ export const CRON_MAX_GAP_DAYS: Record<IngestSource, number> = {
   dvf: 45,
 };
 
+/** Statut binaire partagé par le verdict, le check-in et la réponse HTTP. */
+export type LivenessStatus = "ok" | "error";
+
 export interface OverdueSource {
   source: IngestSource;
   /** `null` : aucun succès connu (ou source absente de la lecture). */
@@ -65,7 +68,7 @@ export interface OverdueSource {
 }
 
 export interface CronLivenessVerdict {
-  status: "ok" | "error";
+  status: LivenessStatus;
   overdue: OverdueSource[];
   /** Nombre de sources évaluées (toujours `INGEST_SOURCES.length`). */
   checked: number;
@@ -75,6 +78,8 @@ export interface CronLivenessVerdict {
  * Évalue la vivacité des crons. Une source est en retard si :
  *  - elle n'a aucun succès connu (`staleness_days === null`) ;
  *  - `staleness_days > CRON_MAX_GAP_DAYS[source]` (borne stricte) ;
+ *  - `staleness_days < 0` : date de fin dans le futur (horloge ou écriture
+ *    fautive), donc donnée incohérente, jamais « fraîche » ;
  *  - elle est absente de `rows` (jamais de « ok » par omission).
  *
  * Critère = `staleness_days` SEUL, pas `data_age_days` : la « source tarie »
@@ -100,7 +105,7 @@ export function evaluateCronLiveness(rows: readonly IngestFreshnessRow[]): CronL
       });
       continue;
     }
-    if (row.staleness_days === null || row.staleness_days > maxGap) {
+    if (row.staleness_days === null || row.staleness_days < 0 || row.staleness_days > maxGap) {
       overdue.push({
         source,
         staleness_days: row.staleness_days,
@@ -118,12 +123,26 @@ export function evaluateCronLiveness(rows: readonly IngestFreshnessRow[]): CronL
   };
 }
 
-/** Phrase lisible nommant les sources en retard (message Sentry, logs). */
+/**
+ * Phrase lisible pour UNE source en retard (message Sentry, logs). Ne dit pas
+ * « cron muet » : un cron qui tourne et échoue est aussi en retard, d'où la
+ * dernière tentative quand elle est connue.
+ */
+export function describeOverdueSource(o: OverdueSource): string {
+  if (o.staleness_days === null) {
+    const attempt =
+      o.last_attempt_status === null ? "" : ` (dernière tentative : ${o.last_attempt_status})`;
+    return `${o.source} : aucun succès connu${attempt}`;
+  }
+  if (o.staleness_days < 0) {
+    return `${o.source} : date du dernier succès dans le futur (${o.last_success_at ?? "?"})`;
+  }
+  const attempt =
+    o.last_attempt_status === null ? "" : ` (dernière tentative : ${o.last_attempt_status})`;
+  return `${o.source} : sans succès depuis ${o.staleness_days} j, seuil ${o.max_gap_days} j${attempt}`;
+}
+
+/** Phrase lisible nommant toutes les sources en retard (logs). */
 export function describeOverdue(overdue: readonly OverdueSource[]): string {
-  const parts = overdue.map((o) =>
-    o.staleness_days === null
-      ? `${o.source} (aucun succès connu)`
-      : `${o.source} (${o.staleness_days} j sans succès, seuil ${o.max_gap_days} j)`,
-  );
-  return `Vigie ingestion : cron muet pour ${parts.join(", ")}`;
+  return `Vigie ingestion : ${overdue.map(describeOverdueSource).join(" ; ")}`;
 }

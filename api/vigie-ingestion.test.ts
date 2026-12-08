@@ -20,6 +20,8 @@ import { __resetSentryForTesting } from "./_lib/sentry.js";
 import handler, {
   VIGIE_MONITOR_CONFIG,
   VIGIE_MONITOR_SLUG,
+  VIGIE_READ_TIMEOUT_MS,
+  type VigieResponse,
   __resetVigieForTesting,
   isAuthorizedCronCall,
 } from "./vigie-ingestion.js";
@@ -103,6 +105,21 @@ async function call(
 
 const freshness = vi.mocked(getDataFreshness);
 
+function bodyOf(res: MockedResponse): VigieResponse {
+  return res.body as VigieResponse;
+}
+
+function scope(): { setFingerprint: ReturnType<typeof vi.fn>; setTag: ReturnType<typeof vi.fn> } {
+  return (
+    Sentry as unknown as {
+      __scope: { setFingerprint: ReturnType<typeof vi.fn>; setTag: ReturnType<typeof vi.fn> };
+    }
+  ).__scope;
+}
+
+/** Appel qui se réclame du cron Vercel (en-tête documenté) avec un jeton donné. */
+const CRON_CLAIM = { "x-vercel-cron-schedule": "0 7 * * *" };
+
 describe("api/vigie-ingestion", () => {
   let errorSpy: ReturnType<typeof vi.spyOn>;
 
@@ -116,6 +133,10 @@ describe("api/vigie-ingestion", () => {
     vi.mocked(Sentry.captureMessage).mockClear();
     vi.mocked(Sentry.captureException).mockClear();
     vi.mocked(Sentry.flush).mockClear();
+    // `restoreAllMocks` (afterEach) efface `mockResolvedValue` : réarmé à chaque test.
+    vi.mocked(Sentry.flush).mockResolvedValue(true);
+    scope().setFingerprint.mockClear();
+    scope().setTag.mockClear();
     freshness.mockReset();
     vi.stubEnv("SENTRY_DSN", "https://abc@o1.ingest.de.sentry.io/123");
     vi.stubEnv("SENTRY_ENVIRONMENT", "");
@@ -124,9 +145,16 @@ describe("api/vigie-ingestion", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllEnvs();
     vi.restoreAllMocks();
   });
+
+  function expectNoSentryEffect(): void {
+    expect(Sentry.captureCheckIn).not.toHaveBeenCalled();
+    expect(Sentry.captureMessage).not.toHaveBeenCalled();
+    expect(Sentry.captureException).not.toHaveBeenCalled();
+  }
 
   it("méthode autre que GET/HEAD → 405, sans lecture ni check-in", async () => {
     const res = await call("POST");
@@ -144,27 +172,6 @@ describe("api/vigie-ingestion", () => {
     expect(Sentry.captureCheckIn).not.toHaveBeenCalled();
   });
 
-  it("production, toutes sources à jour → check-in ok, aucun message, flush", async () => {
-    freshness.mockResolvedValue(rows());
-    const res = await call();
-
-    expect(res.statusCode).toBe(200);
-    expect(res.body).toEqual({
-      status: "ok",
-      checked: INGEST_SOURCES.length,
-      overdue: [],
-      checkin: "sent",
-      timestamp: expect.any(String),
-    });
-    expect(Sentry.captureCheckIn).toHaveBeenCalledTimes(1);
-    expect(Sentry.captureCheckIn).toHaveBeenCalledWith(
-      { monitorSlug: "ingestion-crons", status: "ok" },
-      VIGIE_MONITOR_CONFIG,
-    );
-    expect(Sentry.captureMessage).not.toHaveBeenCalled();
-    expect(Sentry.flush).toHaveBeenCalled();
-  });
-
   it("config du moniteur versionnée (slug, crontab, marge Hobby, UTC, seuils 1)", () => {
     expect(VIGIE_MONITOR_SLUG).toBe("ingestion-crons");
     expect(VIGIE_MONITOR_CONFIG).toEqual({
@@ -177,100 +184,183 @@ describe("api/vigie-ingestion", () => {
     });
   });
 
-  it("source en retard → check-in error + message error nommant la source, fingerprint stable", async () => {
-    freshness.mockResolvedValue(rows({ rpps: 50 }));
-    const res = await call();
+  describe("cron authentifié en production", () => {
+    it("toutes sources à jour → check-in ok, aucun message, flush avant la réponse", async () => {
+      freshness.mockResolvedValue(rows());
+      const res = await call();
 
-    const body = res.body as { status: string; overdue: Array<{ source: string }> };
-    expect(res.statusCode).toBe(200);
-    expect(body.status).toBe("error");
-    expect(body.overdue.map((o) => o.source)).toEqual(["rpps"]);
-    expect(Sentry.captureCheckIn).toHaveBeenCalledWith(
-      { monitorSlug: "ingestion-crons", status: "error" },
-      VIGIE_MONITOR_CONFIG,
-    );
-    expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
-    const [message, level] = vi.mocked(Sentry.captureMessage).mock.calls[0] ?? [];
-    expect(message).toContain("rpps");
-    expect(level).toBe("error");
-    const scope = (Sentry as unknown as { __scope: { setFingerprint: ReturnType<typeof vi.fn> } })
-      .__scope;
-    expect(scope.setFingerprint).toHaveBeenCalledWith(["ingest_vigie_overdue"]);
-    expect(Sentry.flush).toHaveBeenCalled();
-  });
-
-  it("lecture en échec → status error + champ error, exception capturée, check-in error", async () => {
-    freshness.mockRejectedValue(new Error("data_freshness: erreur lecture ingest_log: boom"));
-    const res = await call();
-
-    const body = res.body as { status: string; error?: string; checkin: string };
-    expect(res.statusCode).toBe(200);
-    expect(body.status).toBe("error");
-    expect(body.error).toContain("boom");
-    expect(body.checkin).toBe("sent");
-    expect(Sentry.captureException).toHaveBeenCalledTimes(1);
-    expect(Sentry.captureCheckIn).toHaveBeenCalledWith(
-      { monitorSlug: "ingestion-crons", status: "error" },
-      VIGIE_MONITOR_CONFIG,
-    );
-    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining("[france-data-mcp]"));
-  });
-
-  it("hors production (preview) → aucun check-in, état explicite", async () => {
-    vi.stubEnv("VERCEL_ENV", "preview");
-    freshness.mockResolvedValue(rows({ rpps: 50 }));
-    const res = await call();
-
-    const body = res.body as { status: string; checkin: string };
-    expect(body.status).toBe("error");
-    expect(body.checkin).toBe("skipped_non_production");
-    expect(Sentry.captureCheckIn).not.toHaveBeenCalled();
-  });
-
-  it("VERCEL_ENV absent (dev local) → aucun check-in", async () => {
-    vi.stubEnv("VERCEL_ENV", "");
-    freshness.mockResolvedValue(rows());
-    const res = await call();
-    expect((res.body as { checkin: string }).checkin).toBe("skipped_non_production");
-    expect(Sentry.captureCheckIn).not.toHaveBeenCalled();
-  });
-
-  it("production sans DSN → checkin sentry_disabled + console.error, statut toujours calculé", async () => {
-    vi.stubEnv("SENTRY_DSN", "");
-    freshness.mockResolvedValue(rows());
-    const res = await call();
-
-    const body = res.body as { status: string; checkin: string };
-    expect(body.status).toBe("ok");
-    expect(body.checkin).toBe("sentry_disabled");
-    expect(Sentry.captureCheckIn).not.toHaveBeenCalled();
-    expect(errorSpy).toHaveBeenCalledWith(
-      expect.stringContaining("Sentry désactivé en production"),
-    );
-  });
-
-  it("check-in qui lève → checkin failed, la réponse part quand même", async () => {
-    vi.mocked(Sentry.captureCheckIn).mockImplementationOnce(() => {
-      throw new Error("transport KO");
+      expect(res.statusCode).toBe(200);
+      expect(bodyOf(res)).toEqual({
+        status: "ok",
+        checked: INGEST_SOURCES.length,
+        overdue: [],
+        checkin: "sent",
+        timestamp: expect.any(String),
+      });
+      expect(Sentry.captureCheckIn).toHaveBeenCalledTimes(1);
+      expect(Sentry.captureCheckIn).toHaveBeenCalledWith(
+        { monitorSlug: "ingestion-crons", status: "ok" },
+        VIGIE_MONITOR_CONFIG,
+      );
+      expect(Sentry.captureMessage).not.toHaveBeenCalled();
+      expect(Sentry.flush).toHaveBeenCalledWith(4000);
     });
-    freshness.mockResolvedValue(rows());
-    const res = await call();
-    expect(res.statusCode).toBe(200);
-    expect((res.body as { checkin: string }).checkin).toBe("failed");
-    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining("captureCheckIn failed"));
+
+    it("une source en retard → check-in error + un message error nommant la source", async () => {
+      freshness.mockResolvedValue(rows({ rpps: 50 }));
+      const res = await call();
+
+      const body = bodyOf(res);
+      expect(body.status).toBe("error");
+      expect(body.overdue.map((o) => o.source)).toEqual(["rpps"]);
+      expect(Sentry.captureCheckIn).toHaveBeenCalledWith(
+        { monitorSlug: "ingestion-crons", status: "error" },
+        VIGIE_MONITOR_CONFIG,
+      );
+      expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+      const [message, level] = vi.mocked(Sentry.captureMessage).mock.calls[0] ?? [];
+      expect(message).toContain("rpps : sans succès depuis 50 j");
+      expect(message).toContain("dernière tentative : success");
+      expect(level).toBe("error");
+      expect(scope().setFingerprint).toHaveBeenCalledWith(["ingest_vigie_overdue", "rpps"]);
+      expect(scope().setTag).toHaveBeenCalledWith("ingest.source", "rpps");
+    });
+
+    it("deux sources en retard → deux messages aux fingerprints distincts, un seul check-in", async () => {
+      freshness.mockResolvedValue(rows({ rpps: 50, ameli_ps: 20 }));
+      await call();
+
+      expect(Sentry.captureMessage).toHaveBeenCalledTimes(2);
+      expect(scope().setFingerprint).toHaveBeenCalledWith(["ingest_vigie_overdue", "rpps"]);
+      expect(scope().setFingerprint).toHaveBeenCalledWith(["ingest_vigie_overdue", "ameli_ps"]);
+      expect(Sentry.captureCheckIn).toHaveBeenCalledTimes(1);
+    });
+
+    it("âge négatif (fin dans le futur) → en retard, check-in error", async () => {
+      freshness.mockResolvedValue(rows({ finess: -1 }));
+      const res = await call();
+      expect(bodyOf(res).status).toBe("error");
+      expect(Sentry.captureCheckIn).toHaveBeenCalledWith(
+        { monitorSlug: "ingestion-crons", status: "error" },
+        VIGIE_MONITOR_CONFIG,
+      );
+    });
+
+    it("lecture en échec → status error + champ error, exception capturée, check-in error", async () => {
+      freshness.mockRejectedValue(new Error("data_freshness: erreur lecture ingest_log: boom"));
+      const res = await call();
+
+      const body = bodyOf(res);
+      expect(res.statusCode).toBe(200);
+      expect(body.status).toBe("error");
+      expect(body.error).toContain("boom");
+      expect(body.checkin).toBe("sent");
+      expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+      expect(Sentry.captureCheckIn).toHaveBeenCalledWith(
+        { monitorSlug: "ingestion-crons", status: "error" },
+        VIGIE_MONITOR_CONFIG,
+      );
+      expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining("[france-data-mcp]"));
+    });
+
+    it("lecture qui ne répond pas → erreur « lecture trop lente » après le délai", async () => {
+      vi.useFakeTimers();
+      freshness.mockReturnValue(new Promise(() => {}));
+      const pending = call();
+      await vi.advanceTimersByTimeAsync(VIGIE_READ_TIMEOUT_MS + 1);
+      const res = await pending;
+
+      const body = bodyOf(res);
+      expect(body.status).toBe("error");
+      expect(body.error).toContain("lecture trop lente");
+      expect(Sentry.captureException).toHaveBeenCalledTimes(1);
+      expect(Sentry.captureCheckIn).toHaveBeenCalledWith(
+        { monitorSlug: "ingestion-crons", status: "error" },
+        VIGIE_MONITOR_CONFIG,
+      );
+    });
+
+    it("flush qui rend false → checkin flush_timeout + console.error", async () => {
+      vi.mocked(Sentry.flush).mockResolvedValueOnce(false);
+      freshness.mockResolvedValue(rows());
+      const res = await call();
+      expect(bodyOf(res).checkin).toBe("flush_timeout");
+      expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining("flush Sentry incomplet"));
+    });
+
+    it("sans DSN → checkin sentry_disabled + console.error, statut toujours calculé", async () => {
+      vi.stubEnv("SENTRY_DSN", "");
+      freshness.mockResolvedValue(rows());
+      const res = await call();
+
+      expect(bodyOf(res).status).toBe("ok");
+      expect(bodyOf(res).checkin).toBe("sentry_disabled");
+      expect(Sentry.captureCheckIn).not.toHaveBeenCalled();
+      expect(errorSpy).toHaveBeenCalledWith(
+        expect.stringContaining("Sentry désactivé en production"),
+      );
+    });
+
+    it("check-in qui lève → checkin failed, la réponse part quand même", async () => {
+      vi.mocked(Sentry.captureCheckIn).mockImplementationOnce(() => {
+        throw new Error("transport KO");
+      });
+      freshness.mockResolvedValue(rows());
+      const res = await call();
+      expect(res.statusCode).toBe(200);
+      expect(bodyOf(res).checkin).toBe("failed");
+      expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining("captureCheckIn failed"));
+    });
+
+    it("secret et en-tête comparés après trim (blancs de bord de la variable d'env)", async () => {
+      vi.stubEnv("CRON_SECRET", ` ${SECRET}\n`);
+      freshness.mockResolvedValue(rows());
+      const res = await call();
+      expect(bodyOf(res).checkin).toBe("sent");
+    });
   });
 
-  function expectNoSentryEffect(): void {
-    expect(Sentry.captureCheckIn).not.toHaveBeenCalled();
-    expect(Sentry.captureMessage).not.toHaveBeenCalled();
-    expect(Sentry.captureException).not.toHaveBeenCalled();
-  }
+  describe("hors production : aucun effet Sentry", () => {
+    it("authentifié en preview, source en retard → skipped_non_production, zéro appel Sentry", async () => {
+      vi.stubEnv("VERCEL_ENV", "preview");
+      freshness.mockResolvedValue(rows({ rpps: 50 }));
+      const res = await call();
+      expect(bodyOf(res).status).toBe("error");
+      expect(bodyOf(res).checkin).toBe("skipped_non_production");
+      expectNoSentryEffect();
+    });
+
+    it("authentifié en preview, lecture en échec → zéro appel Sentry", async () => {
+      vi.stubEnv("VERCEL_ENV", "preview");
+      freshness.mockRejectedValue(new Error("boom"));
+      const res = await call();
+      expect(bodyOf(res).checkin).toBe("skipped_non_production");
+      expectNoSentryEffect();
+    });
+
+    it("VERCEL_ENV absent (dev local) → skipped_non_production", async () => {
+      vi.stubEnv("VERCEL_ENV", "");
+      freshness.mockResolvedValue(rows());
+      const res = await call();
+      expect(bodyOf(res).checkin).toBe("skipped_non_production");
+      expectNoSentryEffect();
+    });
+
+    it("CRON_SECRET absent hors production → non authentifié, aucune alerte", async () => {
+      vi.stubEnv("CRON_SECRET", "");
+      vi.stubEnv("VERCEL_ENV", "preview");
+      freshness.mockResolvedValue(rows());
+      const res = await call();
+      expect(bodyOf(res).checkin).toBe("skipped_unauthenticated");
+      expectNoSentryEffect();
+    });
+  });
 
   describe("authentification du cron (effets Sentry réservés)", () => {
     it("non authentifié en production, source en retard → verdict rendu, zéro effet Sentry", async () => {
       freshness.mockResolvedValue(rows({ rpps: 50 }));
       const res = await call("GET", {});
-      const body = res.body as { status: string; checkin: string; overdue: unknown[] };
+      const body = bodyOf(res);
       expect(res.statusCode).toBe(200);
       expect(body.status).toBe("error");
       expect(body.overdue).toHaveLength(1);
@@ -282,7 +372,7 @@ describe("api/vigie-ingestion", () => {
     it("non authentifié en production, lecture en échec → status error, zéro effet Sentry", async () => {
       freshness.mockRejectedValue(new Error("boom"));
       const res = await call("GET", {});
-      const body = res.body as { status: string; checkin: string; error?: string };
+      const body = bodyOf(res);
       expect(body.status).toBe("error");
       expect(body.error).toContain("boom");
       expect(body.checkin).toBe("skipped_unauthenticated");
@@ -297,51 +387,79 @@ describe("api/vigie-ingestion", () => {
       ["jeton de longueur différente", { authorization: "Bearer court" }],
       ["secret sans le préfixe Bearer", { authorization: SECRET }],
       ["en-tête absent", {}],
-    ])("%s → non authentifié", async (_label, headers) => {
+    ])("%s, sans se réclamer du cron → non authentifié", async (_label, headers) => {
       freshness.mockResolvedValue(rows({ rpps: 50 }));
       const res = await call("GET", headers);
-      expect((res.body as { checkin: string }).checkin).toBe("skipped_unauthenticated");
+      expect(bodyOf(res).checkin).toBe("skipped_unauthenticated");
       expectNoSentryEffect();
     });
 
-    it("isAuthorizedCronCall : en-tête non-string refusé", () => {
+    it("isAuthorizedCronCall : en-tête non-string refusé, trim des deux côtés", () => {
       expect(isAuthorizedCronCall(undefined, SECRET)).toBe(false);
       expect(isAuthorizedCronCall([`Bearer ${SECRET}`], SECRET)).toBe(false);
       expect(isAuthorizedCronCall(`Bearer ${SECRET}`, SECRET)).toBe(true);
+      expect(isAuthorizedCronCall(`  Bearer ${SECRET} `, ` ${SECRET}\n`)).toBe(true);
     });
 
-    it("CRON_SECRET absent en production → cron_secret_missing, un seul avertissement sur deux appels", async () => {
+    it.each([
+      ["en-tête x-vercel-cron-schedule", { ...CRON_CLAIM, authorization: "Bearer faux" }],
+      ["user-agent vercel-cron", { "user-agent": "vercel-cron/1.0", authorization: "Bearer faux" }],
+      ["en-tête cron sans Authorization", { ...CRON_CLAIM }],
+    ])(
+      "se réclame du cron (%s) avec un jeton refusé → cron_auth_rejected, une seule alerte sur deux appels",
+      async (_label, headers) => {
+        freshness.mockResolvedValue(rows({ rpps: 50 }));
+        const r1 = await call("GET", headers);
+        const r2 = await call("GET", headers);
+        expect(bodyOf(r1).checkin).toBe("cron_auth_rejected");
+        expect(bodyOf(r2).checkin).toBe("cron_auth_rejected");
+        expect(Sentry.captureCheckIn).not.toHaveBeenCalled();
+        expect(Sentry.captureException).not.toHaveBeenCalled();
+        expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
+        expect(Sentry.captureMessage).toHaveBeenCalledWith(
+          expect.stringContaining("appel du cron Vercel refusé"),
+          "error",
+        );
+        expect(scope().setFingerprint).toHaveBeenCalledWith(["ingest_vigie_cron_auth_rejected"]);
+        const logs = errorSpy.mock.calls.filter((c) =>
+          String(c[0] ?? "").includes("appel du cron Vercel refusé"),
+        );
+        expect(logs).toHaveLength(2);
+      },
+    );
+
+    it("se réclame du cron avec un jeton refusé HORS production → non authentifié, rien", async () => {
+      vi.stubEnv("VERCEL_ENV", "preview");
+      freshness.mockResolvedValue(rows());
+      const res = await call("GET", { ...CRON_CLAIM, authorization: "Bearer faux" });
+      expect(bodyOf(res).checkin).toBe("skipped_unauthenticated");
+      expectNoSentryEffect();
+    });
+
+    it("CRON_SECRET absent en production → cron_secret_missing, une seule alerte error sur deux appels", async () => {
       vi.stubEnv("CRON_SECRET", "");
       freshness.mockResolvedValue(rows({ rpps: 50 }));
       const r1 = await call();
       const r2 = await call();
-      expect((r1.body as { checkin: string }).checkin).toBe("cron_secret_missing");
-      expect((r2.body as { checkin: string }).checkin).toBe("cron_secret_missing");
+      expect(bodyOf(r1).checkin).toBe("cron_secret_missing");
+      expect(bodyOf(r2).checkin).toBe("cron_secret_missing");
       expect(Sentry.captureCheckIn).not.toHaveBeenCalled();
       expect(Sentry.captureException).not.toHaveBeenCalled();
-      // Seul effet Sentry permis : l'avertissement de config, une fois.
+      // Seul effet Sentry permis : l'alerte systémique, une fois, niveau error.
       expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
       expect(Sentry.captureMessage).toHaveBeenCalledWith(
         expect.stringContaining("CRON_SECRET absent"),
-        "warning",
+        "error",
       );
+      expect(scope().setFingerprint).toHaveBeenCalledWith(["ingest_vigie_cron_secret_missing"]);
       const missingLogs = errorSpy.mock.calls.filter((c) =>
         String(c[0] ?? "").includes("CRON_SECRET absent"),
       );
-      expect(missingLogs.length).toBeGreaterThanOrEqual(2);
-    });
-
-    it("CRON_SECRET absent hors production → non authentifié, aucun avertissement", async () => {
-      vi.stubEnv("CRON_SECRET", "");
-      vi.stubEnv("VERCEL_ENV", "preview");
-      freshness.mockResolvedValue(rows());
-      const res = await call();
-      expect((res.body as { checkin: string }).checkin).toBe("skipped_unauthenticated");
-      expectNoSentryEffect();
+      expect(missingLogs).toHaveLength(2);
     });
 
     it("la valeur de CRON_SECRET n'apparaît jamais dans la réponse", async () => {
-      for (const headers of [AUTH, {}]) {
+      for (const headers of [AUTH, {}, { ...CRON_CLAIM }]) {
         freshness.mockResolvedValue(rows({ rpps: 50 }));
         const res = await call("GET", headers);
         expect(JSON.stringify(res.body)).not.toContain(SECRET);

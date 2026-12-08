@@ -378,24 +378,27 @@ export function captureCronCheckIn(
 }
 
 /**
- * Alerte systémique de la vigie d'ingestion (`api/vigie-ingestion.ts`) :
- * niveau `error`, fingerprint stable → UNE issue Sentry qui se rouvre tant que
- * des crons restent muets, quel que soit l'ensemble des sources en retard
- * (le détail voyage dans le contexte et le message). No-op si Sentry est
+ * Alerte de la vigie d'ingestion (`api/vigie-ingestion.ts`), niveau `error`.
+ * Le fingerprint est fourni par l'appelant : une issue par source en retard
+ * (`["ingest_vigie_overdue", source]`), ou une issue par panne systémique
+ * (`["ingest_vigie_cron_secret_missing"]`…). Le premier élément du
+ * fingerprint sert aussi de tag `ingest.vigie`. No-op si Sentry est
  * désactivé, ne throw jamais.
  */
 export function captureIngestVigieAlert(
-  fingerprint: string,
+  fingerprint: readonly [string, ...string[]],
   message: string,
   context: Record<string, unknown>,
+  tags: Record<string, string> = {},
 ): void {
   ensureInit();
   if (!enabled) return;
 
   try {
     Sentry.withScope((scope) => {
-      scope.setTag("ingest.vigie", fingerprint);
-      scope.setFingerprint([fingerprint]);
+      scope.setTag("ingest.vigie", fingerprint[0]);
+      for (const [key, value] of Object.entries(tags)) scope.setTag(key, value);
+      scope.setFingerprint([...fingerprint]);
       scope.setContext("ingest_vigie", context);
       Sentry.captureMessage(message, "error");
     });
@@ -431,14 +434,21 @@ export function captureIngestVigieException(fingerprint: string, err: unknown): 
  * juste après la réponse HTTP, sans ce flush les events en file d'attente
  * sont perdus. Timeout court par défaut (2s) pour ne pas pénaliser la
  * latence des réponses sans erreur.
+ *
+ * Renvoie `true` si la file est vidée (ou Sentry désactivé : rien à vider),
+ * `false` si le délai est dépassé ou si le flush lève. Les appelants qui
+ * n'ont pas besoin de confirmation (`scheduleObservabilityFlush`) ignorent
+ * le retour ; la vigie d'ingestion s'en sert pour ne pas annoncer un
+ * check-in « envoyé » resté en file.
  */
-export async function flushSentry(timeoutMs = 2000): Promise<void> {
-  if (!enabled) return;
+export async function flushSentry(timeoutMs = 2000): Promise<boolean> {
+  if (!enabled) return true;
   try {
-    await Sentry.flush(timeoutMs);
+    return await Sentry.flush(timeoutMs);
   } catch (err) {
     const reason = err instanceof Error ? err.message : String(err);
     console.error(`[france-data-mcp] Sentry flush failed: ${reason}`);
+    return false;
   }
 }
 

@@ -7,33 +7,37 @@
  * l'intérieur. L'endpoint lit `ingest_log`, évalue les 7 sources
  * (`evaluateCronLiveness`) et envoie UN check-in au moniteur cron Sentry
  * `ingestion-crons` (un seul moniteur pour toutes les sources : le plan
- * gratuit n'en inclut qu'un). Deux pannes distinctes deviennent visibles :
- *  - un cron d'ingestion muet → check-in `error` + issue Sentry nommant les
- *    sources en retard ;
+ * gratuit n'en inclut qu'un). Pannes rendues visibles :
+ *  - une source sans succès au-delà de son seuil → check-in `error` (l'agrégat)
+ *    + UNE issue Sentry PAR source (fingerprint `["ingest_vigie_overdue",
+ *    source]`) : une deuxième source qui se tait pendant qu'une première est
+ *    déjà rouge notifie à son tour ;
+ *  - lecture d'`ingest_log` en échec ou trop lente (> 4 s) → check-in `error`
+ *    + exception, jamais « ok » ;
  *  - la vigie elle-même qui ne tourne plus → Sentry ne reçoit plus de
  *    check-in et marque le moniteur « manqué ».
  *
- * Lecture publique, effets de bord réservés au cron authentifié :
+ * Lecture publique, effets de bord réservés au cron authentifié EN PRODUCTION :
  *  - tout GET calcule et renvoie le verdict : c'est une page d'état, jamais
  *    de 401. Le statut est CALCULÉ côté serveur à partir de la base (un tiers
  *    ne peut pas forger un « ok »), `getDataFreshness` est en cache 5 minutes,
  *    et la réponse ne contient que des dates et statuts déjà publics via le
  *    tool MCP `data_freshness` ;
- *  - les effets Sentry (check-in, message d'alerte, exception) ne partent que
- *    pour l'appel du cron Vercel, reconnu à son en-tête
- *    `Authorization: Bearer $CRON_SECRET` (Vercel l'envoie dès que la variable
- *    `CRON_SECRET` existe). Sans ce garde, le dépôt étant public et le chemin
- *    connu, boucler sur l'URL pendant qu'une source est en retard (état qui
- *    dure des jours) brûlerait le quota d'événements Sentry : le plafond de
- *    6 check-ins/minute ne protège que les check-ins, pas les messages ;
- *  - `CRON_SECRET` absent en production : la vigie serait inerte en silence.
- *    D'où `checkin: "cron_secret_missing"`, un `console.error` à chaque appel
- *    et UN avertissement de config Sentry par instance (seul effet Sentry
- *    permis sans authentification, et borné).
- *
- * Le check-in ne part QUE si `VERCEL_ENV === "production"` : Sentry marque
- * « manqué » tout environnement de moniteur qui a reçu un check-in puis se
- * tait, un déploiement preview ne doit donc jamais en créer un.
+ *  - les effets Sentry (check-in, messages, exception) ne partent que pour
+ *    l'appel du cron Vercel portant `Authorization: Bearer $CRON_SECRET`
+ *    (Vercel l'envoie dès que la variable existe), et seulement si
+ *    `VERCEL_ENV === "production"`. Sans ce garde, le dépôt étant public et le
+ *    chemin connu, boucler sur l'URL pendant un retard (état qui dure des
+ *    jours) brûlerait le quota d'événements Sentry ; et Sentry marque
+ *    « manqué » tout environnement de moniteur qui a reçu un check-in puis se
+ *    tait, un preview ne doit donc jamais en créer un ;
+ *  - deux pannes de configuration rendraient la vigie inerte en silence, elles
+ *    sont donc bruyantes (`console.error` à chaque appel + UNE alerte `error`
+ *    par instance) : `CRON_SECRET` absent en production
+ *    (`cron_secret_missing`), et un appel qui se réclame du cron Vercel
+ *    (en-tête `x-vercel-cron-schedule` ou user-agent `vercel-cron…`) avec un
+ *    jeton refusé (`cron_auth_rejected`). Ces en-têtes sont falsifiables :
+ *    c'est accepté parce que l'effet est borné à un événement par instance.
  */
 
 import { createHash, timingSafeEqual } from "node:crypto";
@@ -41,21 +45,28 @@ import type { VercelRequest, VercelResponse } from "@vercel/node";
 import { getDataFreshness } from "../src/storage/ingest-log.js";
 import {
   type CronLivenessVerdict,
+  type LivenessStatus,
+  type OverdueSource,
   VIGIE_CRON_SCHEDULE,
   describeOverdue,
+  describeOverdueSource,
   evaluateCronLiveness,
 } from "./_lib/ingest-vigie.js";
-import { prodOnlyConfigWarner } from "./_lib/once-warner.js";
+import { type OnceWarner, onceWarner } from "./_lib/once-warner.js";
 import {
+  type CronCheckInOutcome,
   type CronMonitorConfig,
   captureCronCheckIn,
   captureIngestVigieAlert,
   captureIngestVigieException,
-  captureMcpConfigWarning,
   flushSentry,
 } from "./_lib/sentry.js";
 
 export const VIGIE_MONITOR_SLUG = "ingestion-crons";
+
+/** Délai de lecture d'`ingest_log` : 4 s + 4 s de flush tiennent sous `maxDuration` 10 s. */
+export const VIGIE_READ_TIMEOUT_MS = 4000;
+export const VIGIE_FLUSH_TIMEOUT_MS = 4000;
 
 /**
  * Config du moniteur, versionnée ici et poussée par chaque check-in (upsert).
@@ -77,74 +88,178 @@ export const VIGIE_MONITOR_CONFIG: CronMonitorConfig = {
 
 /** État du check-in Sentry dans la réponse. */
 export type VigieCheckinState =
-  | "sent"
-  | "failed"
-  | "sentry_disabled"
+  | CronCheckInOutcome
+  | "flush_timeout"
   | "skipped_non_production"
   | "skipped_unauthenticated"
-  | "cron_secret_missing";
+  | "cron_secret_missing"
+  | "cron_auth_rejected";
 
-export interface VigieResponse {
-  status: "ok" | "error";
-  checked: number;
-  overdue: CronLivenessVerdict["overdue"];
+interface VigieResponseBase {
   checkin: VigieCheckinState;
-  /** Présent uniquement quand la lecture d'`ingest_log` a échoué. */
-  error?: string;
   timestamp: string;
 }
 
-const CRON_SECRET_MISSING_MESSAGE =
-  "vigie-ingestion : CRON_SECRET absent en production, la vigie des crons n'émet aucun check-in";
+/** Réponse : verdict évalué, ou échec de lecture (champ `error` obligatoire). */
+export type VigieResponse =
+  | (VigieResponseBase & {
+      status: LivenessStatus;
+      checked: number;
+      overdue: OverdueSource[];
+      error?: never;
+    })
+  | (VigieResponseBase & { status: "error"; checked: 0; overdue: []; error: string });
 
-/** Un avertissement de config Sentry par instance (mécanisme one-shot partagé). */
-const cronSecretMissingWarner = prodOnlyConfigWarner(
-  "ingest_vigie_cron_secret_missing",
-  CRON_SECRET_MISSING_MESSAGE,
-  captureMcpConfigWarning,
-);
+// ── Mode d'appel ─────────────────────────────────────────────────────────
 
-/** Test-only : réarme l'avertissement one-shot. */
+type CallMode =
+  | "production_cron"
+  | "non_production"
+  | "unauthenticated"
+  | "cron_secret_missing"
+  | "cron_auth_rejected";
+
+interface SystemicAlert {
+  fingerprint: string;
+  message: string;
+  warner: OnceWarner;
+}
+
+const SECRET_MISSING: SystemicAlert = {
+  fingerprint: "ingest_vigie_cron_secret_missing",
+  message:
+    "vigie-ingestion : CRON_SECRET absent en production, la vigie des crons n'émet aucun check-in",
+  warner: onceWarner(),
+};
+
+const AUTH_REJECTED: SystemicAlert = {
+  fingerprint: "ingest_vigie_cron_auth_rejected",
+  message:
+    "vigie-ingestion : appel du cron Vercel refusé (jeton ne correspondant pas à CRON_SECRET), aucun check-in émis",
+  warner: onceWarner(),
+};
+
+/** Test-only : réarme les alertes one-shot. */
 export function __resetVigieForTesting(): void {
-  cronSecretMissingWarner.reset();
+  SECRET_MISSING.warner.reset();
+  AUTH_REJECTED.warner.reset();
+}
+
+type Policy =
+  | { emit: true }
+  | { emit: false; checkin: VigieCheckinState; systemic?: SystemicAlert };
+
+/**
+ * Seule source du droit d'émettre et de l'état `checkin` hors émission.
+ * `switch` exhaustif : un mode ajouté sans cas casse la compilation au lieu
+ * d'envoyer un check-in.
+ */
+function policyFor(mode: CallMode): Policy {
+  switch (mode) {
+    case "production_cron":
+      return { emit: true };
+    case "non_production":
+      return { emit: false, checkin: "skipped_non_production" };
+    case "unauthenticated":
+      return { emit: false, checkin: "skipped_unauthenticated" };
+    case "cron_secret_missing":
+      return { emit: false, checkin: "cron_secret_missing", systemic: SECRET_MISSING };
+    case "cron_auth_rejected":
+      return { emit: false, checkin: "cron_auth_rejected", systemic: AUTH_REJECTED };
+    default: {
+      const unreachable: never = mode;
+      throw new Error(`[france-data-mcp] vigie-ingestion : mode inconnu ${String(unreachable)}`);
+    }
+  }
 }
 
 function cronSecret(): string | null {
-  const secret = process.env.CRON_SECRET;
-  return typeof secret === "string" && secret.trim().length > 0 ? secret : null;
+  const secret = process.env.CRON_SECRET?.trim();
+  return secret ? secret : null;
 }
 
 /**
- * Vrai si l'en-tête `Authorization` vaut exactement `Bearer <secret>`.
- * Comparaison à temps constant sur des empreintes SHA-256 : deux buffers de
- * même longueur quel que soit l'en-tête reçu, donc ni le contenu ni la
- * longueur du secret ne fuient par le temps de réponse.
+ * Vrai si l'en-tête `Authorization` vaut `Bearer <secret>`. Les deux côtés
+ * sont normalisés par `trim()` : un parseur HTTP retire les blancs de bord
+ * d'un en-tête, une variable d'env peut en porter un. Comparaison à temps
+ * constant sur des empreintes SHA-256 : deux buffers de même longueur quel
+ * que soit l'en-tête reçu, ni le contenu ni la longueur du secret ne fuient.
  */
 export function isAuthorizedCronCall(header: unknown, secret: string): boolean {
   if (typeof header !== "string") return false;
   const digest = (v: string): Buffer => createHash("sha256").update(v, "utf8").digest();
-  return timingSafeEqual(digest(header), digest(`Bearer ${secret}`));
+  return timingSafeEqual(digest(header.trim()), digest(`Bearer ${secret.trim()}`));
 }
 
-type CallMode =
-  | { kind: "cron_secret_missing" }
-  | { kind: "unauthenticated" }
-  | { kind: "authenticated" };
+/** L'appel se réclame-t-il du cron Vercel ? (en-têtes falsifiables, cf. en-tête du fichier) */
+function claimsVercelCron(req: VercelRequest): boolean {
+  const schedule = req.headers["x-vercel-cron-schedule"];
+  if (typeof schedule === "string" && schedule.length > 0) return true;
+  const ua = req.headers["user-agent"];
+  return typeof ua === "string" && ua.startsWith("vercel-cron");
+}
 
 function callMode(req: VercelRequest): CallMode {
+  const production = process.env.VERCEL_ENV === "production";
   const secret = cronSecret();
-  if (secret === null) {
-    return process.env.VERCEL_ENV === "production"
-      ? { kind: "cron_secret_missing" }
-      : { kind: "unauthenticated" };
+  if (secret === null) return production ? "cron_secret_missing" : "unauthenticated";
+  if (isAuthorizedCronCall(req.headers.authorization, secret)) {
+    return production ? "production_cron" : "non_production";
   }
-  return isAuthorizedCronCall(req.headers.authorization, secret)
-    ? { kind: "authenticated" }
-    : { kind: "unauthenticated" };
+  return production && claimsVercelCron(req) ? "cron_auth_rejected" : "unauthenticated";
 }
 
-function sendCheckIn(status: "ok" | "error"): VigieCheckinState {
-  if (process.env.VERCEL_ENV !== "production") return "skipped_non_production";
+// ── Lecture ──────────────────────────────────────────────────────────────
+
+type Evaluation =
+  | { ok: true; verdict: CronLivenessVerdict }
+  | { ok: false; err: unknown; reason: string };
+
+async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`lecture trop lente (> ${ms} ms)`)), ms);
+  });
+  try {
+    // `race` attache un gestionnaire à `promise` : un rejet tardif après le
+    // délai n'est pas une rejection non gérée.
+    return await Promise.race([promise, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function evaluate(): Promise<Evaluation> {
+  try {
+    const rows = await withTimeout(getDataFreshness(), VIGIE_READ_TIMEOUT_MS);
+    return { ok: true, verdict: evaluateCronLiveness(rows) };
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    // Log à chaque appel (gratuit) ; l'exception Sentry, elle, est réservée
+    // au cron authentifié en production (cf. handler).
+    console.error(`[france-data-mcp] vigie-ingestion : lecture ingest_log impossible : ${reason}`);
+    return { ok: false, err, reason };
+  }
+}
+
+// ── Effets ───────────────────────────────────────────────────────────────
+
+function emitAlerts(evaluation: Evaluation): void {
+  if (!evaluation.ok) {
+    captureIngestVigieException("ingest_vigie_read_failed", evaluation.err);
+    return;
+  }
+  for (const overdue of evaluation.verdict.overdue) {
+    captureIngestVigieAlert(
+      ["ingest_vigie_overdue", overdue.source],
+      `Vigie ingestion : ${describeOverdueSource(overdue)}`,
+      { ...overdue },
+      { "ingest.source": overdue.source },
+    );
+  }
+}
+
+function sendCheckIn(status: LivenessStatus): VigieCheckinState {
   const outcome = captureCronCheckIn(VIGIE_MONITOR_SLUG, status, VIGIE_MONITOR_CONFIG);
   if (outcome === "sentry_disabled") {
     // En production, une vigie sans Sentry est une vigie aveugle : le
@@ -156,20 +271,9 @@ function sendCheckIn(status: "ok" | "error"): VigieCheckinState {
   return outcome;
 }
 
-type Evaluation =
-  | { ok: true; verdict: CronLivenessVerdict }
-  | { ok: false; err: unknown; reason: string };
-
-async function evaluate(): Promise<Evaluation> {
-  try {
-    return { ok: true, verdict: evaluateCronLiveness(await getDataFreshness()) };
-  } catch (err) {
-    const reason = err instanceof Error ? err.message : String(err);
-    // Log à chaque appel (gratuit) ; l'exception Sentry, elle, est réservée
-    // au cron authentifié (cf. handler).
-    console.error(`[france-data-mcp] vigie-ingestion : lecture ingest_log impossible : ${reason}`);
-    return { ok: false, err, reason };
-  }
+function raiseSystemic(alert: SystemicAlert): void {
+  console.error(`[france-data-mcp] ${alert.message}`);
+  alert.warner.warn(() => captureIngestVigieAlert([alert.fingerprint], alert.message, {}));
 }
 
 export default async function handler(req: VercelRequest, res: VercelResponse): Promise<void> {
@@ -183,61 +287,50 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     return;
   }
 
-  const mode = callMode(req);
-  const effects = mode.kind === "authenticated";
+  const policy = policyFor(callMode(req));
   const evaluation = await evaluate();
-  const status: "ok" | "error" =
+  const status: LivenessStatus =
     evaluation.ok && evaluation.verdict.status === "ok" ? "ok" : "error";
 
-  // Logs à chaque appel (gratuits) ; effets Sentry au seul cron authentifié.
-  if (evaluation.ok) {
-    if (evaluation.verdict.status === "error") {
-      const message = describeOverdue(evaluation.verdict.overdue);
-      console.error(`[france-data-mcp] ${message}`);
-      if (effects) {
-        captureIngestVigieAlert("ingest_vigie_overdue", message, {
-          overdue_sources: evaluation.verdict.overdue.map((o) => o.source),
-          overdue: evaluation.verdict.overdue,
-        });
-      }
-    }
-  } else {
-    // Ne jamais répondre « ok » quand on n'a pas pu lire : un check-in
-    // `error` rend la panne de lecture visible dans le moniteur (log déjà
-    // émis par `evaluate`).
-    if (effects) captureIngestVigieException("ingest_vigie_read_failed", evaluation.err);
+  if (evaluation.ok && evaluation.verdict.status === "error") {
+    console.error(`[france-data-mcp] ${describeOverdue(evaluation.verdict.overdue)}`);
   }
 
   let checkin: VigieCheckinState;
-  if (mode.kind === "cron_secret_missing") {
-    console.error(`[france-data-mcp] ${CRON_SECRET_MISSING_MESSAGE}`);
-    cronSecretMissingWarner.warn();
-    checkin = "cron_secret_missing";
-  } else if (mode.kind === "unauthenticated") {
-    checkin = "skipped_unauthenticated";
-  } else {
+  if (policy.emit) {
+    emitAlerts(evaluation);
     checkin = sendCheckIn(status);
+  } else {
+    if (policy.systemic) raiseSystemic(policy.systemic);
+    checkin = policy.checkin;
   }
 
+  // Flush AVANT la réponse : Vercel coupe le process juste après. Un check-in
+  // remis au SDK mais resté en file n'est pas « envoyé ».
+  const flushed = await flushSentry(VIGIE_FLUSH_TIMEOUT_MS);
+  if (checkin === "sent" && !flushed) {
+    console.error(
+      "[france-data-mcp] vigie-ingestion : flush Sentry incomplet, check-in peut-être perdu",
+    );
+    checkin = "flush_timeout";
+  }
+
+  const timestamp = new Date().toISOString();
   const body: VigieResponse = evaluation.ok
     ? {
         status,
         checked: evaluation.verdict.checked,
         overdue: evaluation.verdict.overdue,
         checkin,
-        timestamp: new Date().toISOString(),
+        timestamp,
       }
     : {
-        status,
+        status: "error",
         checked: 0,
         overdue: [],
         checkin,
         error: `lecture ingest_log impossible : ${evaluation.reason}`,
-        timestamp: new Date().toISOString(),
+        timestamp,
       };
-
-  // Vercel coupe le process juste après la réponse : sans flush, le check-in
-  // et l'alerte en file d'attente seraient perdus. No-op si rien n'a été émis.
-  await flushSentry();
   res.status(200).json(body);
 }
