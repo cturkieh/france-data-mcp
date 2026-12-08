@@ -74,12 +74,18 @@ export interface CronLivenessVerdict {
   checked: number;
 }
 
+/** En dessous, l'âge négatif n'est plus un simple décalage d'horloge (cf. `evaluateCronLiveness`). */
+const FUTURE_TOLERANCE_DAYS = -1;
+
 /**
  * Évalue la vivacité des crons. Une source est en retard si :
  *  - elle n'a aucun succès connu (`staleness_days === null`) ;
  *  - `staleness_days > CRON_MAX_GAP_DAYS[source]` (borne stricte) ;
- *  - `staleness_days < 0` : date de fin dans le futur (horloge ou écriture
- *    fautive), donc donnée incohérente, jamais « fraîche » ;
+ *  - `staleness_days < -1` : date de fin plus d'un jour dans le futur
+ *    (horloge ou écriture fautive), donc donnée incohérente, jamais « fraîche ».
+ *    `-1` reste fraîche : `ageInDays` arrondit par `Math.floor`, un succès
+ *    quelques millisecondes « dans le futur » (décalage d'horloge base/Vercel)
+ *    donne déjà `-1` ;
  *  - elle est absente de `rows` (jamais de « ok » par omission).
  *
  * Critère = `staleness_days` SEUL, pas `data_age_days` : la « source tarie »
@@ -97,7 +103,7 @@ export function evaluateCronLiveness(rows: readonly IngestFreshnessRow[]): CronL
     const row = bySource.get(source);
     const staleness = row?.staleness_days ?? null;
     // `null` couvre aussi la source absente de la lecture.
-    if (staleness === null || staleness < 0 || staleness > maxGap) {
+    if (staleness === null || staleness < FUTURE_TOLERANCE_DAYS || staleness > maxGap) {
       overdue.push({
         source,
         staleness_days: staleness,
@@ -126,7 +132,7 @@ export function describeOverdueSource(o: OverdueSource): string {
   if (o.staleness_days === null) {
     return `${o.source} : aucun succès connu${attempt}`;
   }
-  if (o.staleness_days < 0) {
+  if (o.staleness_days < FUTURE_TOLERANCE_DAYS) {
     return `${o.source} : date du dernier succès dans le futur (${o.last_success_at ?? "?"})`;
   }
   return `${o.source} : sans succès depuis ${o.staleness_days} j, seuil ${o.max_gap_days} j${attempt}`;

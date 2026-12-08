@@ -81,8 +81,12 @@ function rows(overrides: Partial<Record<IngestSource, number | null>> = {}): Ing
   });
 }
 
+/** Réponse de l'appel en cours : lue par le mock de `Sentry.flush` pour vérifier l'ordre. */
+let currentCaptured: ReturnType<typeof makeMockVercelRes>["captured"] | null = null;
+
 async function call(method = "GET", headers: Record<string, string> = AUTH): Promise<CallResult> {
   const { res, captured } = makeMockVercelRes();
+  currentCaptured = captured;
   await handler(makeReq(method, headers), res);
   return { statusCode: captured.status, body: captured.json, ended: captured.ended };
 }
@@ -177,6 +181,13 @@ describe("api/vigie-ingestion", () => {
 
   describe("cron authentifié en production", () => {
     it("toutes sources à jour → check-in ok, aucun message, flush avant la réponse", async () => {
+      // Le mock note si le corps est déjà écrit quand le flush est appelé :
+      // un flush déplacé après `res.json` serait coupé par Vercel.
+      let bodyWrittenAtFlush: boolean | null = null;
+      vi.mocked(Sentry.flush).mockImplementationOnce(async () => {
+        bodyWrittenAtFlush = currentCaptured?.json !== undefined;
+        return true;
+      });
       freshness.mockResolvedValue(rows());
       const res = await call();
 
@@ -192,6 +203,7 @@ describe("api/vigie-ingestion", () => {
       expectCheckIn("ok");
       expect(Sentry.captureMessage).not.toHaveBeenCalled();
       expect(Sentry.flush).toHaveBeenCalledWith(4000);
+      expect(bodyWrittenAtFlush).toBe(false);
     });
 
     it("une source en retard → check-in error + un message error nommant la source", async () => {
@@ -221,8 +233,8 @@ describe("api/vigie-ingestion", () => {
       expect(Sentry.captureCheckIn).toHaveBeenCalledTimes(1);
     });
 
-    it("âge négatif (fin dans le futur) → en retard, check-in error", async () => {
-      freshness.mockResolvedValue(rows({ finess: -1 }));
+    it("âge < -1 (plus d'un jour dans le futur) → en retard, check-in error", async () => {
+      freshness.mockResolvedValue(rows({ finess: -2 }));
       const res = await call();
       expect(bodyOf(res).status).toBe("error");
       expectCheckIn("error");

@@ -107,7 +107,11 @@ describe("evaluateCronLiveness", () => {
 });
 
 describe("âge négatif", () => {
-  it("staleness_days < 0 (fin dans le futur) = en retard, pas fraîche", () => {
+  it("-1 (décalage d'horloge de quelques ms, arrondi par Math.floor) = fraîche", () => {
+    expect(evaluateCronLiveness(allFresh({ finess: -1 })).status).toBe("ok");
+  });
+
+  it("< -1 (plus d'un jour dans le futur) = en retard, pas fraîche", () => {
     const v = evaluateCronLiveness(allFresh({ finess: -2 }));
     expect(v.status).toBe("error");
     expect(v.overdue.map((o) => o.source)).toEqual(["finess"]);
