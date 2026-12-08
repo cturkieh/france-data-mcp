@@ -6,6 +6,19 @@ SemVer (la branche `0.x` autorise les breaking changes mineurs documentés).
 
 ## [Unreleased]
 
+### Security
+
+- **Mise à jour de sécurité des dépendances, sans aucun saut de version majeure.** Côté
+  production : `@sentry/node` 10.78 (retire `@fastify/otel` et les instrumentations
+  OpenTelemetry vulnérables), `@supabase/supabase-js` 2.120, `@vercel/functions` 3.12 ; côté
+  outillage, mineures et surcharges `pnpm.overrides` dans la même majeure. Effet mesuré :
+  `pnpm audit --prod` passe de 26 à 1 vulnérabilité ; 36 des 76 alertes Dependabot devraient se
+  fermer (projection d'après le lockfile). Aucune faille n'était exploitable : les modules visés
+  étaient installés mais jamais chargés par l'endpoint ni par le paquet npm. Reste à traiter,
+  car il faut une majeure : `vitest` (outillage de test), `@vercel/node` (outillage de build),
+  `csv-parse` 5 → 7 (scripts d'ingestion seulement). Pour les utilisateurs npm : le plancher de
+  `@supabase/supabase-js` passe à `^2.120.0`.
+
 ### Changed
 
 - **Les copies de secours `_previous` vivent 4 jours au lieu de 7 à 13, nettoyage quotidien.** Le
