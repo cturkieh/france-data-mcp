@@ -14,8 +14,11 @@ SemVer (la branche `0.x` autorise les breaking changes mineurs documentés).
   Vercel appelle `/api/vigie-ingestion`, qui lit `ingest_log` et vérifie que chaque source a réussi un run
   récemment (FINESS 30 jours, Ameli et CDS 14, RPPS, Sit@del et DVF 45, IRIS 400). Le verdict part au
   moniteur cron Sentry `ingestion-crons` : une source en retard ouvre une alerte qui la nomme, et si la
-  vigie elle-même cesse de tourner, Sentry signale le signal manquant. Le statut est calculé côté serveur,
-  l'endpoint ne demande donc pas d'authentification.
+  vigie elle-même cesse de tourner, Sentry signale le signal manquant. La page reste lisible par tous,
+  mais seul l'appel du cron Vercel (en-tête `Authorization: Bearer $CRON_SECRET`) déclenche les alertes :
+  boucler sur l'URL ne peut pas consommer le quota Sentry. Prérequis de déploiement : créer la variable
+  `CRON_SECRET` dans Vercel (production) avant la mise en ligne, sinon le moniteur n'apparaît jamais
+  (`/healthz` expose `cron_secret.configured`, la vigie répond `checkin: "cron_secret_missing"`).
 
 ### Changed
 
