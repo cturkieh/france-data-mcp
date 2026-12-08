@@ -15,6 +15,7 @@ overrides:
   source-map-js@>=1.0.0 <1.2.2: ^1.2.2
   tar@>=7.0.0 <7.5.24: ^7.5.24
   undici@>=5.0.0 <5.29.0: ^5.29.0
+  ws@>=8.0.0 <8.23.0: ^8.23.0
 
 importers:
 
@@ -1094,7 +1095,7 @@ packages:
     engines: {node: '>= 20'}
     peerDependencies:
       '@aws-sdk/credential-provider-web-identity': '*'
-      ws: '>=8'
+      ws: ^8.23.0
     peerDependenciesMeta:
       '@aws-sdk/credential-provider-web-identity':
         optional: true
