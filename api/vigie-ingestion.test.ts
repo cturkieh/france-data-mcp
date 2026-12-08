@@ -7,7 +7,7 @@
  */
 
 import * as Sentry from "@sentry/node";
-import type { VercelRequest, VercelResponse } from "@vercel/node";
+import type { VercelRequest } from "@vercel/node";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   INGEST_CADENCE,
@@ -17,6 +17,7 @@ import {
   getDataFreshness,
 } from "../src/storage/ingest-log.js";
 import { __resetSentryForTesting } from "./_lib/sentry.js";
+import { makeMockVercelRes } from "./_lib/test-helpers.js";
 import handler, {
   VIGIE_MONITOR_CONFIG,
   VIGIE_MONITOR_SLUG,
@@ -49,31 +50,17 @@ vi.mock("../src/storage/ingest-log.js", async (importOriginal) => {
   return { ...actual, getDataFreshness: vi.fn() };
 });
 
-type MockedResponse = VercelResponse & { statusCode: number; body: unknown; ended: boolean };
+interface CallResult {
+  statusCode: number | undefined;
+  body: unknown;
+  ended: boolean;
+}
 
 const SECRET = "s3cr3t-cron-value";
 const AUTH = { authorization: `Bearer ${SECRET}` };
 
 function makeReq(method: string, headers: Record<string, string> = AUTH): VercelRequest {
   return { method, headers, socket: {} } as unknown as VercelRequest;
-}
-
-function makeRes(): MockedResponse {
-  const res: Partial<MockedResponse> = { statusCode: 0, body: undefined, ended: false };
-  res.status = vi.fn((code: number) => {
-    res.statusCode = code;
-    return res as MockedResponse;
-  });
-  res.json = vi.fn((data: unknown) => {
-    res.body = data;
-    res.ended = true;
-    return res as MockedResponse;
-  });
-  res.end = vi.fn(() => {
-    res.ended = true;
-    return res as MockedResponse;
-  });
-  return res as MockedResponse;
 }
 
 function rows(overrides: Partial<Record<IngestSource, number | null>> = {}): IngestFreshnessRow[] {
@@ -94,18 +81,15 @@ function rows(overrides: Partial<Record<IngestSource, number | null>> = {}): Ing
   });
 }
 
-async function call(
-  method = "GET",
-  headers: Record<string, string> = AUTH,
-): Promise<MockedResponse> {
-  const res = makeRes();
+async function call(method = "GET", headers: Record<string, string> = AUTH): Promise<CallResult> {
+  const { res, captured } = makeMockVercelRes();
   await handler(makeReq(method, headers), res);
-  return res;
+  return { statusCode: captured.status, body: captured.json, ended: captured.ended };
 }
 
 const freshness = vi.mocked(getDataFreshness);
 
-function bodyOf(res: MockedResponse): VigieResponse {
+function bodyOf(res: CallResult): VigieResponse {
   return res.body as VigieResponse;
 }
 
@@ -149,6 +133,13 @@ describe("api/vigie-ingestion", () => {
     vi.unstubAllEnvs();
     vi.restoreAllMocks();
   });
+
+  function expectCheckIn(status: "ok" | "error"): void {
+    expect(Sentry.captureCheckIn).toHaveBeenCalledWith(
+      { monitorSlug: "ingestion-crons", status },
+      VIGIE_MONITOR_CONFIG,
+    );
+  }
 
   function expectNoSentryEffect(): void {
     expect(Sentry.captureCheckIn).not.toHaveBeenCalled();
@@ -198,10 +189,7 @@ describe("api/vigie-ingestion", () => {
         timestamp: expect.any(String),
       });
       expect(Sentry.captureCheckIn).toHaveBeenCalledTimes(1);
-      expect(Sentry.captureCheckIn).toHaveBeenCalledWith(
-        { monitorSlug: "ingestion-crons", status: "ok" },
-        VIGIE_MONITOR_CONFIG,
-      );
+      expectCheckIn("ok");
       expect(Sentry.captureMessage).not.toHaveBeenCalled();
       expect(Sentry.flush).toHaveBeenCalledWith(4000);
     });
@@ -213,10 +201,7 @@ describe("api/vigie-ingestion", () => {
       const body = bodyOf(res);
       expect(body.status).toBe("error");
       expect(body.overdue.map((o) => o.source)).toEqual(["rpps"]);
-      expect(Sentry.captureCheckIn).toHaveBeenCalledWith(
-        { monitorSlug: "ingestion-crons", status: "error" },
-        VIGIE_MONITOR_CONFIG,
-      );
+      expectCheckIn("error");
       expect(Sentry.captureMessage).toHaveBeenCalledTimes(1);
       const [message, level] = vi.mocked(Sentry.captureMessage).mock.calls[0] ?? [];
       expect(message).toContain("rpps : sans succès depuis 50 j");
@@ -240,10 +225,7 @@ describe("api/vigie-ingestion", () => {
       freshness.mockResolvedValue(rows({ finess: -1 }));
       const res = await call();
       expect(bodyOf(res).status).toBe("error");
-      expect(Sentry.captureCheckIn).toHaveBeenCalledWith(
-        { monitorSlug: "ingestion-crons", status: "error" },
-        VIGIE_MONITOR_CONFIG,
-      );
+      expectCheckIn("error");
     });
 
     it("lecture en échec → status error + champ error, exception capturée, check-in error", async () => {
@@ -256,10 +238,7 @@ describe("api/vigie-ingestion", () => {
       expect(body.error).toContain("boom");
       expect(body.checkin).toBe("sent");
       expect(Sentry.captureException).toHaveBeenCalledTimes(1);
-      expect(Sentry.captureCheckIn).toHaveBeenCalledWith(
-        { monitorSlug: "ingestion-crons", status: "error" },
-        VIGIE_MONITOR_CONFIG,
-      );
+      expectCheckIn("error");
       expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining("[france-data-mcp]"));
     });
 
@@ -274,10 +253,7 @@ describe("api/vigie-ingestion", () => {
       expect(body.status).toBe("error");
       expect(body.error).toContain("lecture trop lente");
       expect(Sentry.captureException).toHaveBeenCalledTimes(1);
-      expect(Sentry.captureCheckIn).toHaveBeenCalledWith(
-        { monitorSlug: "ingestion-crons", status: "error" },
-        VIGIE_MONITOR_CONFIG,
-      );
+      expectCheckIn("error");
     });
 
     it("flush qui rend false → checkin flush_timeout + console.error", async () => {

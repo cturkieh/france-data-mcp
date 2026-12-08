@@ -95,23 +95,15 @@ export function evaluateCronLiveness(rows: readonly IngestFreshnessRow[]): CronL
   for (const source of INGEST_SOURCES) {
     const maxGap = CRON_MAX_GAP_DAYS[source];
     const row = bySource.get(source);
-    if (!row) {
+    const staleness = row?.staleness_days ?? null;
+    // `null` couvre aussi la source absente de la lecture.
+    if (staleness === null || staleness < 0 || staleness > maxGap) {
       overdue.push({
         source,
-        staleness_days: null,
+        staleness_days: staleness,
         max_gap_days: maxGap,
-        last_success_at: null,
-        last_attempt_status: null,
-      });
-      continue;
-    }
-    if (row.staleness_days === null || row.staleness_days < 0 || row.staleness_days > maxGap) {
-      overdue.push({
-        source,
-        staleness_days: row.staleness_days,
-        max_gap_days: maxGap,
-        last_success_at: row.last_success_at,
-        last_attempt_status: row.last_attempt_status,
+        last_success_at: row?.last_success_at ?? null,
+        last_attempt_status: row?.last_attempt_status ?? null,
       });
     }
   }
@@ -129,16 +121,14 @@ export function evaluateCronLiveness(rows: readonly IngestFreshnessRow[]): CronL
  * dernière tentative quand elle est connue.
  */
 export function describeOverdueSource(o: OverdueSource): string {
+  const attempt =
+    o.last_attempt_status === null ? "" : ` (dernière tentative : ${o.last_attempt_status})`;
   if (o.staleness_days === null) {
-    const attempt =
-      o.last_attempt_status === null ? "" : ` (dernière tentative : ${o.last_attempt_status})`;
     return `${o.source} : aucun succès connu${attempt}`;
   }
   if (o.staleness_days < 0) {
     return `${o.source} : date du dernier succès dans le futur (${o.last_success_at ?? "?"})`;
   }
-  const attempt =
-    o.last_attempt_status === null ? "" : ` (dernière tentative : ${o.last_attempt_status})`;
   return `${o.source} : sans succès depuis ${o.staleness_days} j, seuil ${o.max_gap_days} j${attempt}`;
 }
 
