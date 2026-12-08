@@ -57,6 +57,7 @@ const ENV_KEYS = [
   "ANS_FHIR_API_KEY",
   "UPSTASH_REDIS_REST_URL",
   "UPSTASH_REDIS_REST_TOKEN",
+  "CRON_SECRET",
 ];
 
 describe("api/healthz", () => {
@@ -104,6 +105,9 @@ describe("api/healthz", () => {
     expect(config.insee_sirene.configured).toBe(false);
     expect(config.ans_fhir.configured).toBe(false);
     expect(config.upstash.configured).toBe(false);
+    expect((body.config as { cron_secret: { configured: boolean } }).cron_secret.configured).toBe(
+      false,
+    );
   });
 
   it("status ok quand Supabase + IP salt configurés, même si autres deps absentes", async () => {
@@ -208,6 +212,25 @@ describe("api/healthz", () => {
     };
     expect(config.sentry.configured).toBe(false);
     expect(config.ip_salt.configured).toBe(false);
+  });
+
+  it("cron_secret : booléen exposé, valeur jamais, et non critique pour status", async () => {
+    process.env.SUPABASE_URL = "https://x.supabase.co";
+    process.env.SUPABASE_ANON_KEY = "anon";
+    process.env.FRANCE_DATA_IP_SALT = "deadbeef".repeat(8);
+
+    const without = makeRes();
+    await handler(makeReq("GET"), without);
+    const b1 = without.body as { status: string; config: { cron_secret: { configured: boolean } } };
+    expect(b1.config.cron_secret.configured).toBe(false);
+    expect(b1.status).toBe("ok");
+
+    process.env.CRON_SECRET = "cron-secret-value-xyz";
+    const withSecret = makeRes();
+    await handler(makeReq("GET"), withSecret);
+    const b2 = withSecret.body as { config: { cron_secret: { configured: boolean } } };
+    expect(b2.config.cron_secret.configured).toBe(true);
+    expect(JSON.stringify(b2)).not.toContain("cron-secret-value-xyz");
   });
 
   it("HEAD returns 200 with no body (cheap monitor ping)", async () => {
