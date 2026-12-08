@@ -106,7 +106,7 @@
     <div class="card">
       <h3>Observabilité & garde-fous <span class="tag patch">transverse</span></h3>
       <div class="zone simple"><div class="zlabel">En simple</div><p>« Quand une source manque, on le dit — jamais un faux zéro silencieux. »</p></div>
-      <div class="zone"><div class="zlabel">Ce qu'on a livré</div><p>Dégradation par section (<code>couverture.&lt;x&gt;=indisponible:&lt;raison&gt;</code>), distinction « pas trouvé » vs « erreur API », Sentry + logs JSON, rate limit 60/min/IP, audit ingestion.</p></div>
+      <div class="zone"><div class="zlabel">Ce qu'on a livré</div><p>Dégradation par section (<code>couverture.&lt;x&gt;=indisponible:&lt;raison&gt;</code>), distinction « pas trouvé » vs « erreur API », Sentry + logs JSON, rate limit 60/min/IP, audit ingestion, vigie quotidienne hors GitHub qui alerte quand un cron d'ingestion se tait (moniteur cron Sentry <code>ingestion-crons</code>).</p></div>
       <div class="zone"><div class="zlabel">Comment c'est fait</div><p>Lib OSS pure (<code>console.warn</code> préfixés) ; endpoint Vercel avec Sentry fingerprinté ; smoke post-deploy gaté (<code>scripts/smoke-deploy.mjs</code>).</p></div>
     </div>
 

@@ -6,6 +6,24 @@ SemVer (la branche `0.x` autorise les breaking changes mineurs documentés).
 
 ## [Unreleased]
 
+### Added
+
+- **Une vigie hors de GitHub prévient quand un cron d'ingestion ne tourne plus.** Jusqu'ici toutes les
+  alertes vivaient dans les jobs GitHub Actions eux-mêmes : un cron qui ne démarre jamais (quota épuisé,
+  planification désactivée ou retardée par GitHub) ne prévenait personne. Chaque jour à 7 h UTC, un cron
+  Vercel appelle `/api/vigie-ingestion`, qui lit `ingest_log` et vérifie que chaque source a réussi un run
+  récemment (FINESS 30 jours, Ameli et CDS 14, RPPS, Sit@del et DVF 45, IRIS 400). Le verdict part au
+  moniteur cron Sentry `ingestion-crons`. Chaque source en retard ouvre sa propre alerte, qui la nomme et
+  donne le statut de la dernière tentative ; une base qui ne répond pas en 4 secondes compte comme un
+  échec ; si la vigie elle-même cesse de tourner, Sentry signale le signal manquant. La page reste
+  lisible par tous, mais seul l'appel du cron Vercel en production (en-tête
+  `Authorization: Bearer $CRON_SECRET`) déclenche les alertes : boucler sur l'URL ne peut pas consommer
+  le quota Sentry. Un secret absent ou un appel du cron refusé lève une alerte dédiée.
+  Prérequis de déploiement : créer la variable `CRON_SECRET` dans Vercel (production) avant la mise en
+  ligne, sinon le moniteur n'apparaît jamais (`/healthz` expose `cron_secret.configured`). La valeur ne doit
+  porter ni espace ni retour à la ligne final, sinon Vercel refuse tout déploiement de production
+  (`INVALID_CRON_SECRET`) : `openssl rand -hex 32 | tr -d '\n' | vercel env add CRON_SECRET production`.
+
 ### Security
 
 - **Mise à jour de sécurité des dépendances, sans aucun saut de version majeure.** Côté

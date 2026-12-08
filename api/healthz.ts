@@ -12,7 +12,8 @@
  *    tools santé tous KO ; IP salt manquant → RGPD non tenu). Le HTTP code
  *    reste 200 pour ne pas casser Smithery / registries, mais un monitor
  *    qui check `status === "ok"` doit alerter.
- *  - Les dépendances non-critiques (Axiom, Sentry, INSEE, ANS, Upstash)
+ *  - Les dépendances non-critiques (Axiom, Sentry, INSEE, ANS, Upstash,
+ *    CRON_SECRET)
  *    peuvent être absentes sans dégrader le statut — elles déclenchent
  *    leurs propres warns one-shot via `captureMcpConfigWarning`.
  *
@@ -40,6 +41,12 @@ export type HealthConfig = {
   insee_sirene: { configured: boolean };
   ans_fhir: { configured: boolean };
   upstash: { configured: boolean };
+  /**
+   * `CRON_SECRET` : authentifie l'appel du cron Vercel à `/api/vigie-ingestion`.
+   * Absent, la vigie des crons d'ingestion n'émet aucun check-in Sentry.
+   * Non critique (ne dégrade pas `status`) : les tools MCP n'en dépendent pas.
+   */
+  cron_secret: { configured: boolean };
 };
 
 function isSet(value: string | undefined): boolean {
@@ -63,6 +70,7 @@ function buildConfig(): HealthConfig {
     upstash: {
       configured: isSet(env.UPSTASH_REDIS_REST_URL) && isSet(env.UPSTASH_REDIS_REST_TOKEN),
     },
+    cron_secret: { configured: isSet(env.CRON_SECRET) },
   };
 }
 
