@@ -6,6 +6,17 @@ SemVer (la branche `0.x` autorise les breaking changes mineurs documentés).
 
 ## [Unreleased]
 
+### Added
+
+- **Une vigie hors de GitHub prévient quand un cron d'ingestion ne tourne plus.** Jusqu'ici toutes les
+  alertes vivaient dans les jobs GitHub Actions eux-mêmes : un cron qui ne démarre jamais (quota épuisé,
+  planification désactivée ou retardée par GitHub) ne prévenait personne. Chaque jour à 7 h UTC, un cron
+  Vercel appelle `/api/vigie-ingestion`, qui lit `ingest_log` et vérifie que chaque source a réussi un run
+  récemment (FINESS 30 jours, Ameli et CDS 14, RPPS, Sit@del et DVF 45, IRIS 400). Le verdict part au
+  moniteur cron Sentry `ingestion-crons` : une source en retard ouvre une alerte qui la nomme, et si la
+  vigie elle-même cesse de tourner, Sentry signale le signal manquant. Le statut est calculé côté serveur,
+  l'endpoint ne demande donc pas d'authentification.
+
 ### Changed
 
 - **Les copies de secours `_previous` vivent 4 jours au lieu de 7 à 13, nettoyage quotidien.** Le

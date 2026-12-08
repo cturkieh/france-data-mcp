@@ -8,8 +8,12 @@
     },
     "api/healthz.ts": {
       "maxDuration": 5
+    },
+    "api/vigie-ingestion.ts": {
+      "maxDuration": 10
     }
   },
+  "crons": [{ "path": "/api/vigie-ingestion", "schedule": "0 7 * * *" }],
   "headers": [
     {
       "source": "/mcp",

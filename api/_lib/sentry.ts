@@ -335,6 +335,98 @@ export function captureUpstreamRateLimit(ctx: UpstreamRateLimitContext): void {
 }
 
 /**
+ * Configuration d'un moniteur cron Sentry, telle qu'acceptée par
+ * `Sentry.captureCheckIn` (2e argument). Dérivée de la signature du SDK
+ * installé plutôt que réécrite : le type `MonitorConfig` n'est pas ré-exporté
+ * par `@sentry/node`, et l'appelant (`api/vigie-ingestion.ts`) n'a pas à
+ * importer le SDK.
+ */
+export type CronMonitorConfig = NonNullable<Parameters<typeof Sentry.captureCheckIn>[1]>;
+
+/**
+ * Issue d'un check-in : `sent` = remis au SDK (envoi effectif au `flushSentry`),
+ * `sentry_disabled` = DSN absent ou init en échec (rien n'est parti),
+ * `failed` = le SDK a levé une exception.
+ */
+export type CronCheckInOutcome = "sent" | "sentry_disabled" | "failed";
+
+/**
+ * Envoie un check-in « heartbeat » (`ok` ou `error`) à un moniteur cron Sentry.
+ * La config passée crée ou met à jour le moniteur (upsert) : elle est
+ * versionnée dans le code, pas réglée à la main dans l'interface.
+ *
+ * Renvoie l'issue réelle, parce que `Sentry.captureCheckIn` sans client
+ * initialisé renvoie quand même un identifiant : sans ce retour, « Sentry
+ * désactivé » se confondrait avec « signal émis ». Ne throw jamais.
+ */
+export function captureCronCheckIn(
+  monitorSlug: string,
+  status: "ok" | "error",
+  monitorConfig: CronMonitorConfig,
+): CronCheckInOutcome {
+  ensureInit();
+  if (!enabled) return "sentry_disabled";
+
+  try {
+    Sentry.captureCheckIn({ monitorSlug, status }, monitorConfig);
+    return "sent";
+  } catch (sentryErr) {
+    const reason = sentryErr instanceof Error ? sentryErr.message : String(sentryErr);
+    console.error(`[france-data-mcp] Sentry captureCheckIn failed: ${reason}`);
+    return "failed";
+  }
+}
+
+/**
+ * Alerte systémique de la vigie d'ingestion (`api/vigie-ingestion.ts`) :
+ * niveau `error`, fingerprint stable → UNE issue Sentry qui se rouvre tant que
+ * des crons restent muets, quel que soit l'ensemble des sources en retard
+ * (le détail voyage dans le contexte et le message). No-op si Sentry est
+ * désactivé, ne throw jamais.
+ */
+export function captureIngestVigieAlert(
+  fingerprint: string,
+  message: string,
+  context: Record<string, unknown>,
+): void {
+  ensureInit();
+  if (!enabled) return;
+
+  try {
+    Sentry.withScope((scope) => {
+      scope.setTag("ingest.vigie", fingerprint);
+      scope.setFingerprint([fingerprint]);
+      scope.setContext("ingest_vigie", context);
+      Sentry.captureMessage(message, "error");
+    });
+  } catch (sentryErr) {
+    const reason = sentryErr instanceof Error ? sentryErr.message : String(sentryErr);
+    console.error(`[france-data-mcp] Sentry captureMessage failed: ${reason}`);
+  }
+}
+
+/**
+ * Exception de la vigie d'ingestion (lecture `ingest_log` impossible) :
+ * fingerprint stable pour grouper. No-op si Sentry est désactivé, ne throw
+ * jamais.
+ */
+export function captureIngestVigieException(fingerprint: string, err: unknown): void {
+  ensureInit();
+  if (!enabled) return;
+
+  try {
+    Sentry.withScope((scope) => {
+      scope.setTag("ingest.vigie", fingerprint);
+      scope.setFingerprint([fingerprint]);
+      Sentry.captureException(err);
+    });
+  } catch (sentryErr) {
+    const reason = sentryErr instanceof Error ? sentryErr.message : String(sentryErr);
+    console.error(`[france-data-mcp] Sentry captureException failed: ${reason}`);
+  }
+}
+
+/**
  * Force le flush des events en attente. Vercel coupe le process serverless
  * juste après la réponse HTTP, sans ce flush les events en file d'attente
  * sont perdus. Timeout court par défaut (2s) pour ne pas pénaliser la
@@ -354,8 +446,7 @@ export async function flushSentry(timeoutMs = 2000): Promise<void> {
  * Indique si Sentry est activé. Volontairement passif : NE déclenche PAS
  * l'init — sinon un caller innocent (middleware, healthcheck) paierait le
  * coût Sentry sur le cold start. La lazyness est garantie par le fait que
- * seuls `captureMcpError` et `captureMcpConfigWarning` peuvent déclencher
- * `ensureInit`.
+ * seules les fonctions `capture*` peuvent déclencher `ensureInit`.
  *
  * Helper exposé pour les tests, mais safe à appeler ailleurs.
  */

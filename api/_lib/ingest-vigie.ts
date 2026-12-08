@@ -1,0 +1,129 @@
+/**
+ * Vigie « le cron n'a jamais démarré » (dead-man's switch) — évaluateur pur.
+ *
+ * Toutes les alertes d'ingestion vivent DANS les jobs GitHub Actions
+ * (`notify-ingest-anomaly`, `notify-ingest-failure`) : un cron qui ne démarre
+ * jamais (quota épuisé, `schedule` désactivé, planification étranglée par
+ * GitHub) ne produit aucune alerte. Ce module lit `ingest_log` (via
+ * `getDataFreshness`) et dit, source par source, si le cron s'est tu trop
+ * longtemps. Il est appelé chaque jour par un cron Vercel, HORS de GitHub
+ * (`api/vigie-ingestion.ts`), qui relaie le verdict à un moniteur cron Sentry.
+ *
+ * Pur : aucune I/O, aucun Sentry — testable sans base ni réseau.
+ */
+
+import {
+  INGEST_SOURCES,
+  type IngestFreshnessRow,
+  type IngestSource,
+} from "../../src/storage/ingest-log.js";
+
+/**
+ * Planification du cron Vercel qui appelle la vigie, et du moniteur Sentry qui
+ * attend son signal. SOURCE UNIQUE côté code : `vercel.json` ne peut pas
+ * importer une constante, son égalité avec cette valeur est donc prouvée par
+ * `api/vercel-config.test.ts`. Quotidien : le plan Hobby de Vercel refuse au
+ * déploiement toute planification plus fréquente.
+ */
+export const VIGIE_CRON_PATH = "/api/vigie-ingestion";
+export const VIGIE_CRON_SCHEDULE = "0 7 * * *";
+
+/**
+ * Écart maximal toléré, en jours, depuis le dernier run RÉUSSI du cron d'une
+ * source. Au-delà, le cron est réputé muet.
+ *
+ * Ce n'est PAS `INGEST_CADENCE.maxAgeDays` : ce dernier borne l'âge de la
+ * DONNÉE servie (DVF, livré par semestre → 230 jours), alors qu'ici on borne le
+ * silence du CRON. Le cron DVF tourne chaque mois, et un run court-circuité
+ * `same_checksum` (fichier amont identique) compte comme succès et remet
+ * `staleness_days` à zéro : un cron vivant ne dépasse donc jamais ~1 mois
+ * même quand la donnée a 6 mois. Calibrage : deux cadences pour l'hebdo
+ * (Ameli, CDS → 14) et le bimensuel (FINESS → 30), une cadence et demie pour
+ * le mensuel (RPPS, Sit@del, DVF → 45), un millésime plus un mois pour
+ * l'annuel (IRIS → 400). Invariant testé : jamais au-dessus de `maxAgeDays`.
+ *
+ * Typé `Record<IngestSource, number>` : une nouvelle source sans seuil casse
+ * la compilation.
+ */
+export const CRON_MAX_GAP_DAYS: Record<IngestSource, number> = {
+  finess: 30,
+  ameli_ps: 14,
+  cds: 14,
+  rpps: 45,
+  sitadel: 45,
+  iris: 400,
+  dvf: 45,
+};
+
+export interface OverdueSource {
+  source: IngestSource;
+  /** `null` : aucun succès connu (ou source absente de la lecture). */
+  staleness_days: number | null;
+  max_gap_days: number;
+  last_success_at: string | null;
+  last_attempt_status: string | null;
+}
+
+export interface CronLivenessVerdict {
+  status: "ok" | "error";
+  overdue: OverdueSource[];
+  /** Nombre de sources évaluées (toujours `INGEST_SOURCES.length`). */
+  checked: number;
+}
+
+/**
+ * Évalue la vivacité des crons. Une source est en retard si :
+ *  - elle n'a aucun succès connu (`staleness_days === null`) ;
+ *  - `staleness_days > CRON_MAX_GAP_DAYS[source]` (borne stricte) ;
+ *  - elle est absente de `rows` (jamais de « ok » par omission).
+ *
+ * Critère = `staleness_days` SEUL, pas `data_age_days` : la « source tarie »
+ * (donnée qui ne bouge plus alors que le cron tourne) a déjà sa vigie
+ * post-cron ; la mêler ici garderait le moniteur rouge pendant tout un gel
+ * amont (Ameli CDS, gel CNAM) et masquerait le vrai signal, un cron muet.
+ */
+export function evaluateCronLiveness(rows: readonly IngestFreshnessRow[]): CronLivenessVerdict {
+  const bySource = new Map<IngestSource, IngestFreshnessRow>();
+  for (const row of rows) bySource.set(row.source, row);
+
+  const overdue: OverdueSource[] = [];
+  for (const source of INGEST_SOURCES) {
+    const maxGap = CRON_MAX_GAP_DAYS[source];
+    const row = bySource.get(source);
+    if (!row) {
+      overdue.push({
+        source,
+        staleness_days: null,
+        max_gap_days: maxGap,
+        last_success_at: null,
+        last_attempt_status: null,
+      });
+      continue;
+    }
+    if (row.staleness_days === null || row.staleness_days > maxGap) {
+      overdue.push({
+        source,
+        staleness_days: row.staleness_days,
+        max_gap_days: maxGap,
+        last_success_at: row.last_success_at,
+        last_attempt_status: row.last_attempt_status,
+      });
+    }
+  }
+
+  return {
+    status: overdue.length === 0 ? "ok" : "error",
+    overdue,
+    checked: INGEST_SOURCES.length,
+  };
+}
+
+/** Phrase lisible nommant les sources en retard (message Sentry, logs). */
+export function describeOverdue(overdue: readonly OverdueSource[]): string {
+  const parts = overdue.map((o) =>
+    o.staleness_days === null
+      ? `${o.source} (aucun succès connu)`
+      : `${o.source} (${o.staleness_days} j sans succès, seuil ${o.max_gap_days} j)`,
+  );
+  return `Vigie ingestion : cron muet pour ${parts.join(", ")}`;
+}
