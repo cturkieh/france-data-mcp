@@ -18,6 +18,13 @@ SemVer (la branche `0.x` autorise les breaking changes mineurs documentés).
   car il faut une majeure : `vitest` (outillage de test), `@vercel/node` (outillage de build),
   `csv-parse` 5 → 7 (scripts d'ingestion seulement). Pour les utilisateurs npm : le plancher de
   `@supabase/supabase-js` passe à `^2.120.0`.
+- **Vercel réinstalle les dépendances de zéro à chaque déploiement** (`installCommand` dans
+  `vercel.json`). Cause : quand une dépendance disparaît du graphe (ici `ws`), pnpm supprime son
+  dossier du cache de build mais laisse le lien `node_modules/.pnpm/node_modules/ws`, désormais
+  cassé ; Vercel le suit en empaquetant `@vercel/functions` et le déploiement échoue en
+  `ENOENT`. Sans ce réglage, la mise en production de cette mise à jour aurait échoué (la
+  version en ligne serait restée l'ancienne). Coût : quelques secondes d'installation par
+  déploiement.
 
 ### Changed
 
