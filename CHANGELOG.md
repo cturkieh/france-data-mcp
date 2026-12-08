@@ -20,7 +20,29 @@ SemVer (la branche `0.x` autorise les breaking changes mineurs documentés).
   `Authorization: Bearer $CRON_SECRET`) déclenche les alertes : boucler sur l'URL ne peut pas consommer
   le quota Sentry. Un secret absent ou un appel du cron refusé lève une alerte dédiée.
   Prérequis de déploiement : créer la variable `CRON_SECRET` dans Vercel (production) avant la mise en
-  ligne, sinon le moniteur n'apparaît jamais (`/healthz` expose `cron_secret.configured`).
+  ligne, sinon le moniteur n'apparaît jamais (`/healthz` expose `cron_secret.configured`). La valeur ne doit
+  porter ni espace ni retour à la ligne final, sinon Vercel refuse tout déploiement de production
+  (`INVALID_CRON_SECRET`) : `openssl rand -hex 32 | tr -d '\n' | vercel env add CRON_SECRET production`.
+
+### Security
+
+- **Mise à jour de sécurité des dépendances, sans aucun saut de version majeure.** Côté
+  production : `@sentry/node` 10.78 (retire `@fastify/otel` et les instrumentations
+  OpenTelemetry vulnérables), `@supabase/supabase-js` 2.120, `@vercel/functions` 3.12 ; côté
+  outillage, mineures et surcharges `pnpm.overrides` dans la même majeure. Effet mesuré :
+  `pnpm audit --prod` passe de 26 à 1 vulnérabilité ; 36 des 76 alertes Dependabot devraient se
+  fermer (projection d'après le lockfile). Aucune faille n'était exploitable : les modules visés
+  étaient installés mais jamais chargés par l'endpoint ni par le paquet npm. Reste à traiter,
+  car il faut une majeure : `vitest` (outillage de test), `@vercel/node` (outillage de build),
+  `csv-parse` 5 → 7 (scripts d'ingestion seulement). Pour les utilisateurs npm : le plancher de
+  `@supabase/supabase-js` passe à `^2.120.0`.
+- **Vercel réinstalle les dépendances de zéro à chaque déploiement** (`installCommand` dans
+  `vercel.json`). Cause : quand une dépendance disparaît du graphe (ici `ws`), pnpm supprime son
+  dossier du cache de build mais laisse le lien `node_modules/.pnpm/node_modules/ws`, désormais
+  cassé ; Vercel le suit en empaquetant `@vercel/functions` et le déploiement échoue en
+  `ENOENT`. Sans ce réglage, la mise en production de cette mise à jour aurait échoué (la
+  version en ligne serait restée l'ancienne). Coût : quelques secondes d'installation par
+  déploiement.
 
 ### Changed
 

@@ -1,5 +1,6 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
+  "installCommand": "rm -rf node_modules && pnpm install --frozen-lockfile",
   "buildCommand": "echo 'API + static landing, no build step needed'",
   "outputDirectory": "public",
   "functions": {
